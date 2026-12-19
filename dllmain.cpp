@@ -1,4 +1,4 @@
-// My GoW Infinite Health + Enemy Damage Multiplier Mod (GoW.exe 1.0.475.7534)
+// My GoW Infinite Health + Toggleable Enemy Damage Multiplier Mod (GoW.exe 1.0.475.7534)
 #include <windows.h>
 #include <cstdint>
 #include <cstring>
@@ -22,7 +22,10 @@
 #pragma comment(linker, "/export:VerQueryValueA=C:\\Windows\\System32\\version.VerQueryValueA")
 #pragma comment(linker, "/export:VerQueryValueW=C:\\Windows\\System32\\version.VerQueryValueW")
 
-// Adjust this multiplier to taste (e.g., 3.0f = 3x damage, 5.0f = 5x damage, 50.0f = near instant-kill)
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "gdi32.lib")
+
 constexpr float ENEMY_DAMAGE_MULTIPLIER = 5.0f;
 
 // Offsets verified from GoW.exe 1.0.475.7534 (Ghidra image base 0x140000000)
@@ -34,6 +37,10 @@ constexpr uintptr_t OFFSET_SET_HP_FUNC   = 0x725600;  // FUN_140725600 - 0x14000
 using SetHitPoints_t = void(__fastcall*)(uintptr_t entity, float newHP, uint8_t flag);
 SetHitPoints_t OriginalSetHitPoints = nullptr;
 uintptr_t g_gameBase = 0;
+
+volatile bool g_godModeEnabled    = true; // Toggle with F1 or Numpad 1
+volatile bool g_damageMultEnabled = true; // Toggle with F2 or Numpad 2
+DWORD g_bannerExpireTick          = 0;
 
 bool IsValidPtr(void* ptr, bool requireWrite = false) {
     if (!ptr) return false;
@@ -60,10 +67,10 @@ void __fastcall HookedSetHitPoints(uintptr_t entity, float newHP, uint8_t flag) 
     if (entity != 0 && IsValidPtr(reinterpret_cast<void*>(entity + OFFSET_CURRENT_HP))) {
         uintptr_t kratosEntity = GetKratosEntity();
         if (kratosEntity != 0 && entity == kratosEntity) {
-            if (newHP > 0.0f && 999999.0f > newHP) {
+            if (g_godModeEnabled && newHP > 0.0f && 999999.0f > newHP) {
                 newHP = 999999.0f;
             }
-        } else {
+        } else if (g_damageMultEnabled) {
             float oldHP = *reinterpret_cast<float*>(entity + OFFSET_CURRENT_HP);
             if (oldHP > 0.0f && oldHP > newHP) {
                 float damageDealt = oldHP - newHP;
@@ -117,18 +124,109 @@ void InstallSetHitPointsHook() {
     }
 }
 
+HWND FindGameWindow() {
+    HWND hwnd = GetForegroundWindow();
+    if (hwnd) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == GetCurrentProcessId()) return hwnd;
+    }
+    return nullptr;
+}
+
+HWND g_overlayWnd = nullptr;
+
+void UpdateOverlayBanner() {
+    if (!g_overlayWnd) {
+        WNDCLASSA wc{};
+        wc.lpfnWndProc   = DefWindowProcA;
+        wc.hInstance     = GetModuleHandleA(nullptr);
+        wc.lpszClassName = "GoWModBannerClass";
+        RegisterClassA(&wc);
+
+        g_overlayWnd = CreateWindowExA(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+            "GoWModBannerClass", "",
+            WS_POPUP,
+            20, 20, 440, 32,
+            nullptr, nullptr, wc.hInstance, nullptr
+        );
+        SetLayeredWindowAttributes(g_overlayWnd, RGB(0, 0, 0), 220, LWA_COLORKEY | LWA_ALPHA);
+    }
+
+    if (GetTickCount() > g_bannerExpireTick) {
+        ShowWindow(g_overlayWnd, SW_HIDE);
+        return;
+    }
+
+    ShowWindow(g_overlayWnd, SW_SHOWNA);
+    HDC hdc = GetDC(g_overlayWnd);
+    if (hdc) {
+        RECT rc{ 0, 0, 440, 32 };
+        HBRUSH bg = CreateSolidBrush(RGB(15, 15, 15));
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+
+        char msg[128];
+        wsprintfA(
+            msg,
+            " [F1/Num1] GodMode: %s  |  [F2/Num2] 5x Damage: %s ",
+            g_godModeEnabled ? "ON" : "OFF",
+            g_damageMultEnabled ? "ON" : "OFF"
+        );
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(0, 255, 120));
+        TextOutA(hdc, 8, 8, msg, lstrlenA(msg));
+        ReleaseDC(g_overlayWnd, hdc);
+    }
+}
+
+void TriggerFeedback(bool turnedOn) {
+    g_bannerExpireTick = GetTickCount() + 2500;
+    if (turnedOn) {
+        PlaySoundA("SystemAsterisk", nullptr, SND_ALIAS | SND_ASYNC);
+    } else {
+        PlaySoundA("SystemHand", nullptr, SND_ALIAS | SND_ASYNC);
+    }
+}
+
 DWORD WINAPI ModThread(LPVOID) {
     g_gameBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     if (!g_gameBase) return 1;
 
     InstallSetHitPointsHook();
+    Sleep(3000);
+    g_bannerExpireTick = GetTickCount() + 4000;
+
+    bool key1WasDown = false;
+    bool key2WasDown = false;
 
     while (true) {
-        uintptr_t kratosEntity = GetKratosEntity();
-        if (kratosEntity != 0 && IsValidPtr(reinterpret_cast<void*>(kratosEntity + OFFSET_CURRENT_HP), true)) {
-            float* currentHP = reinterpret_cast<float*>(kratosEntity + OFFSET_CURRENT_HP);
-            if (*currentHP > 0.0f && 999999.0f > *currentHP) {
-                *currentHP = 999999.0f;
+        // F1 or Numpad 1 toggles Infinite Health
+        bool key1Down = ((GetAsyncKeyState(VK_F1) | GetAsyncKeyState(VK_NUMPAD1)) & 0x8000) != 0;
+        if (key1Down && !key1WasDown) {
+            g_godModeEnabled = !g_godModeEnabled;
+            TriggerFeedback(g_godModeEnabled);
+        }
+        key1WasDown = key1Down;
+
+        // F2 or Numpad 2 toggles 5x Enemy Damage
+        bool key2Down = ((GetAsyncKeyState(VK_F2) | GetAsyncKeyState(VK_NUMPAD2)) & 0x8000) != 0;
+        if (key2Down && !key2WasDown) {
+            g_damageMultEnabled = !g_damageMultEnabled;
+            TriggerFeedback(g_damageMultEnabled);
+        }
+        key2WasDown = key2Down;
+
+        UpdateOverlayBanner();
+
+        if (g_godModeEnabled) {
+            uintptr_t kratosEntity = GetKratosEntity();
+            if (kratosEntity != 0 && IsValidPtr(reinterpret_cast<void*>(kratosEntity + OFFSET_CURRENT_HP), true)) {
+                float* currentHP = reinterpret_cast<float*>(kratosEntity + OFFSET_CURRENT_HP);
+                if (*currentHP > 0.0f && 999999.0f > *currentHP) {
+                    *currentHP = 999999.0f;
+                }
             }
         }
         Sleep(10);
